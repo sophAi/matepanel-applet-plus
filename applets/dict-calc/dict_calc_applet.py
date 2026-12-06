@@ -154,7 +154,10 @@ DEFAULT_CONFIG = {
     "deepl_api_key": "",                 # DeepL API Free (:fx) 或 Pro Key
     "hotkey_open_window": "<Super>o",    # 聚焦面板輸入框 / 呼叫查詢的全域快捷鍵
     "hotkey_scan_selection": "<Super>d", # 立即查詢目前滑鼠反白文字 (Scan Selection) 的全域快捷鍵
+    "hotkey_show_last": "<Super>r",      # 循環開啟與關閉上次查詢結果的全域快捷鍵
     "calc_auto_copy": True,              # 數學計算模式預設自動將結果存入系統剪貼簿 (可直接 Ctrl+V)
+    "calc_show_history": True,           # 一般計算結果是否一併顯示最近歷史紀錄
+    "calc_history_max": 10,              # 數學計算模式下顯示的最近歷史紀錄筆數上限
     "active_dict_group": "custom",       # "custom" (已勾選常用), "en_zh", "ja_zh", "sci_en", "all"
     "dict_root_dir": "/usr/share/stardict/dic",  # StarDict 詞典根目錄路徑 (留空則掃描系統預設路徑)
     "enabled_dicts": [
@@ -441,6 +444,9 @@ class CustomBubbleManager:
 
     def __init__(self):
         self._windows = []
+
+    def is_visible(self):
+        return any(w.get_visible() for w in list(self._windows))
 
     def close_all(self):
         for w in list(self._windows):
@@ -1214,7 +1220,7 @@ class SafeMathCalculator:
                 self.last_ans = val
             if record_history:
                 self.history.insert(0, (expr, res_str))
-                self.history = self.history[:20]
+                self.history = self.history[:50]
             return (True, res_str, None)
         except Exception as exc:
             return (True, None, str(exc))
@@ -3926,7 +3932,9 @@ class DictCalcPopupWindow(Gtk.Window):
         )
         self.position_and_show(near_pointer=near_pointer)
 
-    def show_calc_result(self, expr_str, res_str, auto_copied, err=None, near_pointer=False):
+    def show_calc_result(self, expr_str, res_str, auto_copied, err=None, near_pointer=False, show_history=None):
+        if show_history is None:
+            show_history = bool(self.parent_widget.config.get("calc_show_history", True))
         self.query_title_lbl.set_markup(f"<b>🧮 計算：{html.escape(expr_str)}</b>")
         if err is not None:
             self._last_calc_result = None
@@ -3959,9 +3967,15 @@ class DictCalcPopupWindow(Gtk.Window):
             + ("狀態：✔ 已自動存入系統剪貼簿，可直接按 Ctrl+V 貼上\n\n" if auto_copied else "\n"),
             self.tag_body,
         )
-        if self.parent_widget.calc.history:
-            buf.insert_with_tags(buf.get_end_iter(), "📜 最近計算歷史紀錄：\n", self.tag_word)
-            for h_expr, h_res in self.parent_widget.calc.history[:10]:
+        if show_history and self.parent_widget.calc.history:
+            hist_max = max(1, min(50, int(self.parent_widget.config.get("calc_history_max", 10))))
+            hist_slice = self.parent_widget.calc.history[:hist_max]
+            buf.insert_with_tags(
+                buf.get_end_iter(),
+                f"📜 最近計算歷史紀錄（最近 {len(hist_slice)} 筆）：\n",
+                self.tag_word,
+            )
+            for h_expr, h_res in hist_slice:
                 buf.insert_with_tags(
                     buf.get_end_iter(), f"  • {h_expr}  =  {h_res}\n", self.tag_body
                 )
@@ -4176,6 +4190,7 @@ class DictCalcWidget(Gtk.EventBox):
         self._last_scanned_text = ""
         self._last_bubble_items = []
         self._last_result_was_bubble = False
+        self._last_query_was_calc = False
         self._query_seq = 0
 
         # Container supporting both 'badge' mode and 'panel_entry' inline search box mode
@@ -4318,14 +4333,35 @@ class DictCalcWidget(Gtk.EventBox):
             except Exception:
                 pass
 
+        hk_last = self.config.get("hotkey_show_last", "").strip()
+        if hk_last and hk_last not in (hk_open, hk_scan):
+            try:
+                if Keybinder.bind(hk_last, self._on_hotkey_show_last):
+                    self._bound_hotkeys.append(hk_last)
+            except Exception:
+                pass
+
     def _on_hotkey_open_window(self, *_args):
         GLib.idle_add(self.focus_panel_search_box)
 
     def _on_hotkey_scan_selection(self, *_args):
         GLib.idle_add(self.trigger_scan_selection_now)
 
+    def _on_hotkey_show_last(self, *_args):
+        GLib.idle_add(self.toggle_last_query_result)
+
+    def _focus_panel_entry_no_select(self):
+        if hasattr(self.panel_entry, "grab_focus_without_selecting"):
+            self.panel_entry.grab_focus_without_selecting()
+        else:
+            self.panel_entry.grab_focus()
+
+    def _focus_panel_entry_end(self):
+        self._focus_panel_entry_no_select()
+        self.panel_entry.set_position(-1)
+
     def focus_panel_search_box(self, timestamp=None):
-        """Force keyboard focus directly into the MATE Panel search box so the cursor stays there."""
+        """Force keyboard focus directly into the MATE Panel search box so the cursor stays at the end."""
         if self.config.get("display_mode", "panel_entry") != "panel_entry":
             # Ensure inline entry is visible when focusing via hotkey
             self.config["display_mode"] = "panel_entry"
@@ -4337,8 +4373,7 @@ class DictCalcWidget(Gtk.EventBox):
                 self.applet.request_focus(ts)
             except Exception:
                 pass
-        self.panel_entry.grab_focus()
-        self.panel_entry.select_region(0, -1)
+        self._focus_panel_entry_end()
 
     # =========================================================================
     # Scan Selection (Mouse Highlight PRIMARY Clipboard Lookup)
@@ -4618,7 +4653,7 @@ class DictCalcWidget(Gtk.EventBox):
                     self.applet.request_focus(event.time)
                 except Exception:
                     pass
-            entry.grab_focus()
+            self._focus_panel_entry_no_select()
         elif event.button == 2:
             # Middle click toggles Scan Selection
             self.toggle_scan_selection()
@@ -4760,7 +4795,7 @@ class DictCalcWidget(Gtk.EventBox):
         if not txt:
             return
         self.execute_query(txt, near_pointer=False, keep_panel_focus=True)
-        entry.select_region(0, -1)
+        entry.set_position(-1)
 
     def _wrap_dbus_font(self, markup_body):
         """Return clean Pango markup body (font size & foreground color are applied by CustomBubbleWindow)."""
@@ -4813,8 +4848,56 @@ class DictCalcWidget(Gtk.EventBox):
     def _notify_dbus(self, summary, body, icon="accessories-dictionary", timeout_sec=None, record_last=True):
         return self._notify_dbus_batch([(summary, body, icon)], timeout_sec=timeout_sec, record_last=record_last)
 
+    def toggle_last_query_result(self, *_args):
+        """Toggle visibility of the most recent query result display (open <-> close)."""
+        bubble_open = self.bubble_mgr.is_visible()
+        win_open = self.popup_win is not None and self.popup_win.is_visible()
+        if bubble_open or win_open:
+            self.bubble_mgr.close_all()
+            if win_open:
+                self.popup_win.hide()
+            return
+        self.show_last_query_result()
+
+    def _format_calc_bubble_body(self, expr, res_str, auto_copy, include_history=True):
+        body_markup = f"{html.escape(expr)} = <b>{html.escape(str(res_str))}</b>" + (
+            "\n✔ 已自動存入系統剪貼簿 (Ctrl+V 可直接貼上)" if auto_copy else ""
+        )
+        if include_history and self.calc.history:
+            hist_max = max(1, min(50, int(self.config.get("calc_history_max", 10))))
+            hist_slice = self.calc.history[:hist_max]
+            hist_lines = "\n".join(
+                f"  {i}. {html.escape(h_expr)}  =  <b>{html.escape(str(h_res))}</b>"
+                for i, (h_expr, h_res) in enumerate(hist_slice, 1)
+            )
+            body_markup += f"\n\n<b>📜 最近計算歷史紀錄（最近 {len(hist_slice)} 筆）：</b>\n{hist_lines}"
+        return body_markup
+
     def show_last_query_result(self, *_args):
         """Re-display the most recent query result pinned (no auto-dismiss countdown)."""
+        if self._last_query_was_calc and self.calc.history:
+            hist_max = max(1, min(50, int(self.config.get("calc_history_max", 10))))
+            hist_slice = self.calc.history[:hist_max]
+            latest_expr, latest_res = hist_slice[0]
+            auto_copy = bool(self.config.get("calc_auto_copy", True))
+            if self._last_result_was_bubble:
+                body_markup = self._format_calc_bubble_body(
+                    latest_expr, latest_res, auto_copy, include_history=True
+                )
+                self._notify_dbus(
+                    f"🧮 數學計算歷史紀錄（最近 {len(hist_slice)} 筆）",
+                    self._wrap_dbus_font(body_markup),
+                    icon="accessories-calculator",
+                    timeout_sec=0,
+                    record_last=False,
+                )
+            else:
+                win = self._ensure_popup_window()
+                win.show_calc_result(
+                    latest_expr, latest_res, auto_copy, err=None, near_pointer=False, show_history=True
+                )
+            return
+
         if self._last_result_was_bubble and self._last_bubble_items:
             # timeout_sec=0 pins the bubble indefinitely until clicked or Esc pressed
             self._notify_dbus_batch(self._last_bubble_items, timeout_sec=0, record_last=False)
@@ -4853,7 +4936,9 @@ class DictCalcWidget(Gtk.EventBox):
         # 1. Check Scientific Calculator first
         is_math, res_str, err = self.calc.try_evaluate(q, record_history=True)
         if is_math:
+            self._last_query_was_calc = True
             auto_copy = bool(self.config.get("calc_auto_copy", True))
+            show_hist = bool(self.config.get("calc_show_history", True))
             if res_str is not None and auto_copy:
                 self.copy_to_clipboard(res_str)
             if res_str is not None and err is None:
@@ -4872,8 +4957,8 @@ class DictCalcWidget(Gtk.EventBox):
                         timeout_sec=timeout_sec,
                     )
                 else:
-                    body_markup = f"{html.escape(q)} = <b>{html.escape(str(res_str))}</b>" + (
-                        "\n✔ 已自動存入系統剪貼簿 (Ctrl+V 可直接貼上)" if auto_copy else ""
+                    body_markup = self._format_calc_bubble_body(
+                        q, res_str, auto_copy, include_history=show_hist
                     )
                     self._notify_dbus(
                         f"🧮 計算結果：{res_str}",
@@ -4882,14 +4967,18 @@ class DictCalcWidget(Gtk.EventBox):
                         timeout_sec=timeout_sec,
                     )
             else:
+                self._last_result_was_bubble = False
                 win = self._ensure_popup_window()
-                win.show_calc_result(q, res_str, auto_copy, err=err, near_pointer=near_pointer)
+                win.show_calc_result(
+                    q, res_str, auto_copy, err=err, near_pointer=near_pointer, show_history=show_hist
+                )
 
             if keep_panel_focus:
                 GLib.idle_add(self._refocus_panel_entry)
             return
 
         # 2. Resolve Active Dictionary Profile (Offline StarDict + Virtual Online Translation Engines)
+        self._last_query_was_calc = False
         use_dbus_dict = out_mode == "dbus_popup"
         gt_enabled = bool(self.config.get("google_translate_enabled", True))
         self._query_seq += 1
@@ -5244,7 +5333,7 @@ class DictCalcWidget(Gtk.EventBox):
 
     def _refocus_panel_entry(self):
         if self.config.get("display_mode", "panel_entry") == "panel_entry":
-            self.panel_entry.grab_focus()
+            self._focus_panel_entry_end()
         return False
 
     def _on_query_dict_done(
@@ -5262,12 +5351,12 @@ class DictCalcWidget(Gtk.EventBox):
             return False
 
         # When aspell returns spelling suggestions, auto-fill the #1 suggestion into the panel entry
-        # and select it so pressing Enter queries it immediately (or typing replaces it).
+        # with the cursor placed at the end (without auto-selecting).
         if spelling_info:
             _orig_w, _sugs, _auto_w = spelling_info
             if _sugs:
                 self.panel_entry.set_text(_sugs[0])
-                self.panel_entry.select_region(0, -1)
+                self.panel_entry.set_position(-1)
 
         # Auto-fallback to Google Translate when offline StarDict returns 0 hits
         if (
@@ -5450,6 +5539,7 @@ class DictCalcWidget(Gtk.EventBox):
         scan_str = f"啟用中 ({mod_txt})" if scan_on else "已關閉 (中鍵點擊可切換)"
         hk_open = self.config.get("hotkey_open_window", "<Ctrl><Alt>d")
         hk_scan = self.config.get("hotkey_scan_selection", "<Ctrl><Alt>s")
+        hk_last = self.config.get("hotkey_show_last", "<Super>r")
         n_dicts = len(self.dict_mgr.all_dicts)
 
         self.set_tooltip_markup(
@@ -5457,7 +5547,7 @@ class DictCalcWidget(Gtk.EventBox):
             f"• 離線詞庫數: <b>{n_dicts}</b> 套\n"
             f"• 滑鼠劃詞查詢 (Scan Selection): <b>{scan_str}</b>\n"
             f"• 計算機結果自動存入剪貼簿: <b>{'開啟 (可直接 Ctrl+V)' if self.config.get('calc_auto_copy', True) else '關閉'}</b>\n"
-            f"• 全域快捷鍵: 呼叫視窗 <b>{html.escape(hk_open)}</b> | 劃詞查詢 <b>{html.escape(hk_scan)}</b>\n"
+            f"• 全域快捷鍵: 呼叫視窗 <b>{html.escape(hk_open)}</b> | 劃詞查詢 <b>{html.escape(hk_scan)}</b> | 上次結果 <b>{html.escape(hk_last)}</b>\n"
             f"<small>左鍵: 開啟查詢/計算視窗 | 中鍵: 開關劃詞取詞 | 右鍵: 偏好設定</small>"
         )
 
@@ -5553,7 +5643,7 @@ class DictCalcWidget(Gtk.EventBox):
                     self.applet.request_focus(event.time)
                 except Exception:
                     pass
-                self.panel_entry.grab_focus()
+                self._focus_panel_entry_no_select()
             return False
         if event.button == 1:
             GObject.signal_stop_emission_by_name(widget, "button-press-event")
@@ -5660,13 +5750,19 @@ class DictCalcWidget(Gtk.EventBox):
         entry_hk_scan.set_text(self.config.get("hotkey_scan_selection", "<Ctrl><Alt>s"))
         entry_hk_scan.set_placeholder_text("例如 <Ctrl><Alt>s 或 <Alt>q")
 
+        entry_hk_last = Gtk.Entry()
+        entry_hk_last.set_text(self.config.get("hotkey_show_last", "<Super>r"))
+        entry_hk_last.set_placeholder_text("例如 <Super>r 或 <Ctrl><Alt>r")
+
         btn_apply_hk = Gtk.Button(label="套用快捷鍵")
 
         hk_grid.attach(Gtk.Label(label="呼叫查詢/計算視窗快捷鍵：", xalign=0.0), 0, 0, 1, 1)
         hk_grid.attach(entry_hk_open, 1, 0, 1, 1)
         hk_grid.attach(Gtk.Label(label="Scan Selection 劃詞查詢快捷鍵：", xalign=0.0), 0, 1, 1, 1)
         hk_grid.attach(entry_hk_scan, 1, 1, 1, 1)
-        hk_grid.attach(btn_apply_hk, 2, 0, 1, 2)
+        hk_grid.attach(Gtk.Label(label="顯示/關閉上次查詢結果快捷鍵：", xalign=0.0), 0, 2, 1, 1)
+        hk_grid.attach(entry_hk_last, 1, 2, 1, 1)
+        hk_grid.attach(btn_apply_hk, 2, 0, 1, 3)
         tab1.pack_start(hk_grid, False, False, 0)
 
         tab1.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
@@ -5700,6 +5796,33 @@ class DictCalcWidget(Gtk.EventBox):
         )
         chk_auto_copy.set_active(self.config.get("calc_auto_copy", True))
         tab1.pack_start(chk_auto_copy, False, False, 0)
+
+        chk_calc_show_hist = Gtk.CheckButton(
+            label="一般計算結果是否顯示歷史紀錄（輸入公式按 Enter 時一併顯示；「顯示上次查詢結果」一律顯示）"
+        )
+        chk_calc_show_hist.set_active(bool(self.config.get("calc_show_history", True)))
+        tab1.pack_start(chk_calc_show_hist, False, False, 0)
+
+        calc_hist_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        calc_hist_box.set_margin_start(14)
+        calc_hist_box.pack_start(Gtk.Label(label="最近數學計算歷史紀錄顯示筆數：", xalign=0.0), False, False, 0)
+        spin_calc_hist = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(
+                value=max(1, min(50, int(self.config.get("calc_history_max", 10)))),
+                lower=1,
+                upper=50,
+                step_increment=1,
+                page_increment=5,
+            )
+        )
+        calc_hist_box.pack_start(spin_calc_hist, False, False, 0)
+        calc_hist_box.pack_start(
+            Gtk.Label(label="筆 (數學模式「顯示上次查詢結果」與結果視窗顯示上限)", xalign=0.0),
+            False,
+            False,
+            0,
+        )
+        tab1.pack_start(calc_hist_box, False, False, 0)
 
         out_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         out_box.set_margin_start(14)
@@ -7367,11 +7490,15 @@ class DictCalcWidget(Gtk.EventBox):
         def apply_tab1(*_):
             old_hk_open = self.config.get("hotkey_open_window", "")
             old_hk_scan = self.config.get("hotkey_scan_selection", "")
+            old_hk_last = self.config.get("hotkey_show_last", "")
             self.config["hotkey_open_window"] = entry_hk_open.get_text().strip()
             self.config["hotkey_scan_selection"] = entry_hk_scan.get_text().strip()
+            self.config["hotkey_show_last"] = entry_hk_last.get_text().strip()
             self.config["scan_selection_enabled"] = chk_scan_en.get_active()
             self.config["scan_modifier"] = combo_mod.get_active_id() or "ctrl"
             self.config["calc_auto_copy"] = chk_auto_copy.get_active()
+            self.config["calc_show_history"] = chk_calc_show_hist.get_active()
+            self.config["calc_history_max"] = max(1, min(50, int(spin_calc_hist.get_value_as_int())))
             self.config["tts_enabled"] = chk_tts_en.get_active()
             self.config["tts_auto_speak"] = chk_tts_auto.get_active()
             self.config["calc_auto_speak"] = chk_calc_speak.get_active()
@@ -7448,6 +7575,7 @@ class DictCalcWidget(Gtk.EventBox):
             if (
                 self.config["hotkey_open_window"] != old_hk_open
                 or self.config["hotkey_scan_selection"] != old_hk_scan
+                or self.config["hotkey_show_last"] != old_hk_last
             ):
                 self.rebind_global_hotkeys()
             self._apply_panel_layout()
@@ -7662,6 +7790,7 @@ class DictCalcWidget(Gtk.EventBox):
         for w_c in (
             chk_scan_en,
             chk_auto_copy,
+            chk_calc_show_hist,
             chk_gt_en,
             chk_gt_fb,
             chk_tr_auto_copy,
@@ -7682,6 +7811,7 @@ class DictCalcWidget(Gtk.EventBox):
         oai_frame.set_sensitive(cur_eng0 == "openai_compat")
         dl_frame.set_sensitive(cur_eng0 == "deepl")
         for sp_c in (
+            spin_calc_hist,
             spin_dbus_max,
             spin_dbus_sec,
             spin_dbus_fs,
