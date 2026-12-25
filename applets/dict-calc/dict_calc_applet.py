@@ -5941,7 +5941,7 @@ class DictCalcWidget(Gtk.EventBox):
         if edge_ok:
             lbl_edge_st.set_markup("<small><span foreground='#10b981'>✔ Edge Neural TTS 已就緒</span>（依下方清單順序由上而下自動備援）</small>")
         else:
-            lbl_edge_st.set_markup("<small><span foreground='#f59e0b'>ℹ 尚未偵測到 edge-tts（將自動跳至下一順位引擎）；安裝指令：pip install --user edge-tts</span></small>")
+            lbl_edge_st.set_markup("<small><span foreground='#f59e0b'>ℹ 尚未偵測到 edge-tts（將自動跳至下一順位引擎）；安裝指令：/usr/bin/python3 -m pip install --user --break-system-packages edge-tts</span></small>")
         tab_tts.pack_start(lbl_edge_st, False, False, 0)
 
         tab_tts.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)

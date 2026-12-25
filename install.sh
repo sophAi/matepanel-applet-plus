@@ -6,6 +6,10 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PANEL_APPLETS_DIR="/usr/share/mate-panel/applets"
 DBUS_SERVICES_DIR="/usr/share/dbus-1/services"
 
+# Prefer system dconf so tools in Anaconda/custom PATH do not shadow it
+DCONF_BIN="/usr/bin/dconf"
+[[ -x "${DCONF_BIN}" ]] || DCONF_BIN="dconf"
+
 # 1. Temp Monitor Applet definitions
 TEMP_DIR="${REPO_DIR}/applets/temp-monitor"
 TEMP_EXEC="${TEMP_DIR}/temp_monitor_applet.py"
@@ -50,8 +54,8 @@ usage() {
   install-desktop                       安裝並啟動「Taskwarrior 桌面嵌入式月曆」開機自啟 (免 sudo)
   uninstall-desktop                     移除並停止「Taskwarrior 桌面嵌入式月曆」開機自啟 (免 sudo)
   reload-desktop                        重新啟動「Taskwarrior 桌面嵌入式月曆」(免 sudo)
-  save-panel-layout                     儲存目前 MATE Panel 佈局快照，並啟用開機延遲自動還原 (防止重開機跑位，免 sudo)
-  restore-panel-layout                  立即從已儲存快照還原 MATE Panel 佈局 (免 sudo)
+  save-panel-layout                     儲存目前 MATE Panel 完整佈局快照（含 object-id-list／toplevels／objects），並啟用開機延遲自動還原 (防止跑位或項目遺失，免 sudo)
+  restore-panel-layout                  立即從已儲存快照還原 MATE Panel 完整佈局（含 object-id-list，相容舊版 objects-only 快照，免 sudo)
   disable-panel-layout                  停用開機自動還原 MATE Panel 佈局 (免 sudo)
   check-deps [all|temp|task|dict|clock] 檢查並提示缺少的必要／建議系統與語音套件 (免 sudo)
 EOF
@@ -101,10 +105,19 @@ check_dependencies() {
         if ! command -v espeak-ng >/dev/null 2>&1 && ! command -v espeak >/dev/null 2>&1; then
             missing_opt+=("espeak-ng")
         fi
-        if ! command -v edge-tts >/dev/null 2>&1 \
-           && [[ ! -x "${HOME}/.local/bin/edge-tts" ]] \
-           && [[ ! -x "/usr/local/bin/edge-tts" ]] \
-           && [[ ! -x "/opt/anaconda3/bin/edge-tts" ]]; then
+        local edge_ok=0
+        local edge_cand
+        for edge_cand in \
+            "$(command -v edge-tts 2>/dev/null || true)" \
+            "${HOME}/.local/bin/edge-tts" \
+            "/usr/local/bin/edge-tts" \
+            "/opt/anaconda3/bin/edge-tts"; do
+            if [[ -n "${edge_cand}" && -x "${edge_cand}" ]] && "${edge_cand}" --version >/dev/null 2>&1; then
+                edge_ok=1
+                break
+            fi
+        done
+        if [[ "${edge_ok}" -eq 0 ]]; then
             missing_edge_tts=1
         fi
     fi
@@ -272,19 +285,19 @@ EOF
         ;;
     save-panel-layout)
         mkdir -p "$(dirname "${PANEL_LAYOUT_FILE}")" "$(dirname "${PANEL_LAYOUT_AUTOSTART}")"
-        dconf dump /org/mate/panel/objects/ > "${PANEL_LAYOUT_FILE}"
+        "${DCONF_BIN}" dump /org/mate/panel/ > "${PANEL_LAYOUT_FILE}"
         cat > "${PANEL_LAYOUT_AUTOSTART}" <<EOF
 [Desktop Entry]
 Type=Application
 Name=MATE Panel Layout Restore
-Comment=Restore saved MATE Panel applet positions after startup if drifted
+Comment=Restore saved MATE Panel applet positions and object-id-list after startup if drifted
 Exec=${REPO_DIR}/install.sh restore-panel-layout --if-drifted
 Terminal=false
 X-MATE-Autostart-enabled=true
 X-MATE-Autostart-Delay=8
 EOF
-        echo "✅ 已儲存目前 MATE Panel 佈局快照至：${PANEL_LAYOUT_FILE}"
-        echo "✅ 已啟用開機延遲自動還原（${PANEL_LAYOUT_AUTOSTART}，延遲 8 秒，偵測到跑位才自動還原並重載面板）"
+        echo "✅ 已儲存目前 MATE Panel 完整佈局快照至：${PANEL_LAYOUT_FILE}（含 object-id-list、toplevel-id-list、toplevels 與 objects）"
+        echo "✅ 已啟用開機延遲自動還原（${PANEL_LAYOUT_AUTOSTART}，延遲 8 秒，偵測到跑位或項目遺失才自動還原並重載面板）"
         echo "💡 建議：在右側各 Applet 右鍵勾選「鎖定於面板」後再執行一次 $0 save-panel-layout 效果最佳！"
         ;;
     restore-panel-layout)
@@ -293,31 +306,67 @@ EOF
             exit 1
         fi
         if [[ "${TARGET}" == "--if-drifted" ]]; then
-            # Only reload mate-panel if any saved applet's position/edge/toplevel actually drifted
-            if /usr/bin/python3 - "${PANEL_LAYOUT_FILE}" <<'PYEOF'
-import configparser, subprocess, sys
+            # Only reload mate-panel if object-id-list/toplevel-id-list or any active applet's layout actually drifted
+            if /usr/bin/python3 - "${PANEL_LAYOUT_FILE}" "${DCONF_BIN}" <<'PYEOF'
+import ast, configparser, subprocess, sys
 
-def parse_layout(text):
+def parse_ini(text):
     cp = configparser.ConfigParser(interpolation=None)
     cp.read_string(text)
-    keys = ("position", "relative-to-edge", "toplevel-id", "panel-right-stick")
-    out = {}
-    for sec in cp.sections():
-        if "/" in sec:
-            continue
-        out[sec] = {k: cp.get(sec, k, fallback="") for k in keys}
-    return out
+    return cp
 
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    saved = parse_layout(f.read())
-live_raw = subprocess.check_output(["dconf", "dump", "/org/mate/panel/objects/"], text=True)
-live = parse_layout(live_raw)
+def section_kv(cp, sec, keys):
+    return {k: cp.get(sec, k, fallback="") for k in keys}
+
+layout_path, dconf_bin = sys.argv[1], sys.argv[2]
+with open(layout_path, "r", encoding="utf-8") as f:
+    saved_cp = parse_ini(f.read())
+
+is_full = ("general" in saved_cp.sections()) or any(s.startswith("objects/") for s in saved_cp.sections())
 
 drifted = False
-for sec, skv in saved.items():
-    if sec not in live or live[sec] != skv:
-        drifted = True
-        break
+if is_full:
+    live_raw = subprocess.check_output([dconf_bin, "dump", "/org/mate/panel/"], text=True)
+    live_cp = parse_ini(live_raw)
+
+    # 1. Check general/object-id-list and general/toplevel-id-list
+    if "general" in saved_cp.sections():
+        for gkey in ("object-id-list", "toplevel-id-list"):
+            if saved_cp.has_option("general", gkey):
+                saved_val = saved_cp.get("general", gkey)
+                live_val = live_cp.get("general", gkey, fallback="") if "general" in live_cp.sections() else ""
+                if saved_val != live_val:
+                    drifted = True
+                    break
+
+    # 2. Check active objects (from object-id-list if present, else all objects/<id>)
+    if not drifted:
+        obj_keys = ("position", "relative-to-edge", "toplevel-id", "panel-right-stick", "applet-iid", "object-type")
+        if saved_cp.has_option("general", "object-id-list"):
+            try:
+                ids = ast.literal_eval(saved_cp.get("general", "object-id-list"))
+                check_secs = [f"objects/{oid}" for oid in ids if saved_cp.has_section(f"objects/{oid}")]
+            except Exception:
+                check_secs = [s for s in saved_cp.sections() if s.startswith("objects/") and s.count("/") == 1]
+        else:
+            check_secs = [s for s in saved_cp.sections() if s.startswith("objects/") and s.count("/") == 1]
+
+        for sec in check_secs:
+            if not live_cp.has_section(sec) or section_kv(saved_cp, sec, obj_keys) != section_kv(live_cp, sec, obj_keys):
+                drifted = True
+                break
+else:
+    # Legacy objects-only snapshot format
+    legacy_keys = ("position", "relative-to-edge", "toplevel-id", "panel-right-stick")
+    live_raw = subprocess.check_output([dconf_bin, "dump", "/org/mate/panel/objects/"], text=True)
+    live_cp = parse_ini(live_raw)
+    for sec in saved_cp.sections():
+        if "/" in sec:
+            continue
+        if not live_cp.has_section(sec) or section_kv(saved_cp, sec, legacy_keys) != section_kv(live_cp, sec, legacy_keys):
+            drifted = True
+            break
+
 sys.exit(1 if drifted else 0)
 PYEOF
             then
@@ -325,7 +374,12 @@ PYEOF
                 exit 0
             fi
         fi
-        dconf load /org/mate/panel/objects/ < "${PANEL_LAYOUT_FILE}"
+        if grep -qE '^\[(general|objects/)' "${PANEL_LAYOUT_FILE}"; then
+            "${DCONF_BIN}" load /org/mate/panel/ < "${PANEL_LAYOUT_FILE}"
+        else
+            "${DCONF_BIN}" load /org/mate/panel/objects/ < "${PANEL_LAYOUT_FILE}"
+            echo "ℹ️  偵測到舊版 objects-only 快照；建議重新執行 $0 save-panel-layout 以升級為完整快照（含 object-id-list）"
+        fi
         if command -v mate-panel >/dev/null 2>&1; then
             nohup mate-panel --replace >/dev/null 2>&1 &
             echo "✅ 已從快照還原 MATE Panel 佈局並重新載入面板（${PANEL_LAYOUT_FILE}）"
